@@ -5,7 +5,7 @@
 1. `pages.lines_json` stores each extracted line with a 1-based page number and a bounding box (PDF points for text pages, scaled image pixels for OCR).
 2. `build_chunks()` groups lines into ~900-character overlapping chunks, tracks the most recent section heading (e.g., `13. Schedule C: temperature-controlled shipments`) and unions line boxes into `chunks.bbox_json`.
 3. TF-IDF is fitted on `chunks.text` for Ready documents in one `(firm, client)`. Query cosine similarity ranks chunks, not whole documents, so a clause in the middle of a 24-page agreement competes with an early generic clause on equal terms.
-4. Each evidence item returns the chunk text (`snippet`), the previous/current/next chunks as `context`, and a `citation` containing document id/name, page, section, bbox, text anchor and a display label.
+4. Each evidence item returns the chunk text (`snippet`), nearby chunks from the same document as `context`, and a `citation` containing document id/name, page, section, bbox, text anchor and a display label. Context never crosses a document boundary.
 5. `/api/documents/{id}/page-image?page&bbox=...` re-renders the original file and draws the bbox rectangle. It rechecks access before serving bytes.
 
 ## Answer policy

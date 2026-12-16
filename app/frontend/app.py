@@ -343,10 +343,25 @@ def chat_page(me: dict) -> None:
     if not client_id:
         st.warning("Select a client workspace first.")
         return
-    _, docs = doc_selector(me, ready_only=True)
+    docs = call("GET", "/api/documents", params={
+        "firm_id": firm_id, "client_id": client_id,
+    }) or []
+    docs = [doc for doc in docs if doc["status"] == "ready"]
+    if not docs:
+        st.info("No ready documents available in this workspace.")
+        return
+    scope = st.radio(
+        "Search scope",
+        ["All ready documents", "One document"],
+        horizontal=True,
+    )
     doc_id = None
-    if docs and st.checkbox("Limit to one document"):
-        chosen = st.selectbox("Search within", docs, format_func=lambda d: f"#{d['id']} {d['original_name']}")
+    if scope == "One document":
+        chosen = st.selectbox(
+            "Search within",
+            docs,
+            format_func=lambda d: f"#{d['id']} {d['original_name']}",
+        )
         doc_id = chosen["id"]
     question = st.text_input("Question", placeholder="Who supplied the steel, and who manufactured it?")
     if st.button("Ask") and question:
@@ -358,6 +373,11 @@ def chat_page(me: dict) -> None:
             badge = "cached" if result.get("cache_hit") else "fresh search"
             st.markdown(f"**Answer** · _{badge}_ · index v{result.get('index_version')}")
             st.write(result["answer"])
+            for conflict in result.get("conflicts", []):
+                st.warning(conflict["message"])
+                for item in conflict.get("evidence", []):
+                    citation = item["citation"]
+                    st.info(f"{citation['label']}: {item['snippet']}")
             st.subheader("Evidence")
             for evidence in result.get("evidence", []):
                 citation = evidence["citation"]

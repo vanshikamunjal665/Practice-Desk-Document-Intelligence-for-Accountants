@@ -32,7 +32,7 @@ See `processing-flow.md`. Summary: validate type/size → SHA-256 dedupe within 
 
 ## Background processing design
 
-One daemon thread consumes a `queue.Queue`. Status lives in SQLite (`documents.status`, `extraction_status`, `indexing_status`, `jobs.status`), so interrupted jobs are recovered on restart. Failures are caught per job; automatic retries are bounded by `max_attempts` (default 3). Manual retry resets the attempt counter but is still bounded. Partial extraction output is deleted inside the same transaction before re-insertion, so retry cannot duplicate records.
+One daemon thread consumes a `queue.Queue`. Status lives in SQLite (`documents.status`, `extraction_status`, `indexing_status`, `jobs.status`), so interrupted jobs are recovered on restart. Failures are caught per job; automatic retries are bounded by `max_attempts` (default 3). A user-triggered retry starts a fresh bounded processing cycle. Partial extraction output is deleted inside the same transaction before re-insertion, so retry cannot duplicate records.
 
 ## Production scaling assumptions
 

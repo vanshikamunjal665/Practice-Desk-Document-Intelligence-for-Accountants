@@ -1,6 +1,6 @@
 """Repeatable end-to-end evaluation against demo fixtures.
 
-Runs twelve checks through the real HTTP API (TestClient), writes a human
+Runs repeatable checks through the real HTTP API (TestClient), writes a human
 readable report to evaluation/RESULTS.md and raw data to evaluation/results.json.
 No answer is hardcoded in the application; checks only assert observable
 behaviour and traceable citations.
@@ -172,6 +172,25 @@ def run() -> None:
             return f"{len(data['tables'])} tables; largest={biggest}; total rows={total}", total >= 170, "pdfplumber should preserve the 173 GST register rows across pages."
         guard("3. Table extraction", register_pdf.name, "At least 170 preserved table rows", "", check_tables)
 
+        # 3b — invoice rows and displayed-total mismatch
+        def check_line_items():
+            data = client.get(
+                f"/api/documents/{d_text['document_id']}/extracted",
+                headers=H(token),
+            ).json()
+            rows = data.get("line_items", [])
+            mismatch = any(w.get("code") == "TOTAL_MISMATCH" for w in data.get("warnings", []))
+            ok = (
+                len(rows) == 3
+                and rows[0]["description"] == "Dock labels"
+                and rows[0]["quantity"] == "3"
+                and rows[0]["unit_price"] == "1,240.00"
+                and rows[0]["amount"] == "3,720.00"
+                and mismatch
+            )
+            return f"rows={len(rows)}; mismatch_warning={mismatch}", ok, "Invoice rows and a displayed-total mismatch must remain inspectable."
+        guard("3b. Invoice rows and mismatch", text_invoice.name, "Three rows with source-backed values and a mismatch warning", "", check_line_items)
+
         # 4 — long agreement retrieval with correct page citation
         def check_agreement():
             result = ask(client, token, firm_id, c_cedar, "claim deadline for delayed temperature-controlled shipment")
@@ -180,6 +199,25 @@ def run() -> None:
             ok = bool(evidence) and 10 <= int(top.get("page", 0)) <= 20 and "temperature-controlled" in evidence[0]["snippet"].lower()
             return f"pages={[e['citation']['page'] for e in evidence[:4]]}; answer={result['answer'][:160]}", ok, "Chunk-level TF-IDF must find the specific schedule rather than the generic early deadline."
         guard("4. Search relevance and page citation", f"{agreement.name} + query about delayed cold-chain claim deadline", "Top evidence from the middle of the 24-page agreement with temperature-controlled clause", "", check_agreement)
+
+        # 4b — honest no-answer
+        def check_no_answer():
+            result = ask(client, token, firm_id, c_cedar, "quarterly cricket scorecard for 1998")
+            ok = result.get("answer") == "Not found in the indexed documents." and not result.get("evidence")
+            return f"answer={result.get('answer')!r}; evidence={len(result.get('evidence', []))}", ok, "Unsupported questions must not receive an extracted passage."
+        guard("4b. Honest no-answer", "Unsupported question in Cedar workspace", "Not found in the indexed documents.", "", check_no_answer)
+
+        # 4c — explicit cross-document precedence evidence
+        def check_conflicts():
+            result = ask(
+                client, token, firm_id, c_cedar,
+                "temperature-controlled remedy deadline notice agreement precedence",
+            )
+            ok = bool(result.get("conflicts")) and len({
+                item["citation"]["document_id"] for item in result.get("evidence", [])
+            }) >= 2
+            return f"documents={result.get('document_count')}; conflicts={len(result.get('conflicts', []))}", ok, "Potentially conflicting or precedence-related passages must remain visible with citations."
+        guard("4c. Conflicting evidence", f"{notice.name} + {agreement.name}", "Both sources remain visible with a conflict/precedence notice", "", check_conflicts)
 
         # 5 — duplicate upload detection
         def check_duplicate():

@@ -28,6 +28,10 @@ STOPWORDS = {
     "from", "as", "has", "have", "had", "can", "could", "would", "should", "my",
     "our", "their", "its", "about", "into", "not", "any", "all", "state", "stated",
 }
+GENERIC_QUERY_TERMS = {
+    "document", "documents", "file", "files", "content", "thing", "things",
+    "information", "overview", "about",
+}
 
 
 def get_index_version(conn: sqlite3.Connection, firm_id: int, client_id: int) -> int:
@@ -137,13 +141,52 @@ def _answer_text(query: str, evidence: list[dict[str, Any]]) -> str:
 
 
 def _context_for(chunks: list[dict[str, Any]], position: int) -> str:
+    """Return nearby context without crossing a document boundary."""
+    document_id = chunks[position]["document_id"]
     parts = []
     for offset in (-1, 0, 1):
         pos = position + offset
-        if 0 <= pos < len(chunks):
+        if 0 <= pos < len(chunks) and chunks[pos]["document_id"] == document_id:
             label = "evidence" if offset == 0 else "context"
             parts.append(f"[{label}] {chunks[pos]['text']}")
     return "\n\n".join(parts)
+
+
+def _specific_query_terms(query: str) -> set[str]:
+    tokens = set(re.findall(r"[a-z0-9]+", query.lower()))
+    return {
+        token for token in tokens
+        if token not in STOPWORDS and token not in GENERIC_QUERY_TERMS and len(token) > 2
+    }
+
+
+def _detect_conflicts(evidence: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
+    """Expose explicit precedence/conflict language without resolving it."""
+    markers = (
+        "does not change", "does not state", "not an amendment", "overrides",
+        "takes precedence", "supersedes", "conflicting", "precedence",
+    )
+    candidates = [
+        item for item in evidence
+        if any(marker in item["snippet"].lower() for marker in markers)
+    ]
+    distinct_documents = {item["citation"]["document_id"] for item in evidence}
+    query_mentions_comparison = bool(
+        {"deadline", "precedence", "amendment", "amend", "conflict", "notice", "agreement"}
+        & set(re.findall(r"[a-z0-9]+", query.lower()))
+    )
+    if len({item["citation"]["document_id"] for item in candidates}) < 2:
+        if len(distinct_documents) < 2 or not query_mentions_comparison:
+            return []
+        candidates = evidence
+    if not candidates:
+        return []
+    return [
+        {
+            "message": "The retrieved passages contain explicit precedence or conflict language. Review both cited sources; the system does not resolve their legal effect.",
+            "evidence": candidates,
+        }
+    ]
 
 
 def _cache_key(firm_id: int, client_id: int, query: str, version: int, doc_id: int | None, top_k: int) -> str:
@@ -174,12 +217,13 @@ def search(
     chunks = index["chunks"]
     if document_id is not None:
         chunks = [c for c in chunks if c["document_id"] == document_id]
-    if index["vectorizer"] is None or not chunks:
+    if not _specific_query_terms(query) or index["vectorizer"] is None or not chunks:
         result = {
             "answer": "Not found in the indexed documents.",
             "evidence": [],
             "index_version": version,
             "document_count": 0,
+            "conflicts": [],
         }
     else:
         # Map global chunk ids to a filtered list for cosine computation.
@@ -218,6 +262,7 @@ def search(
             "evidence": evidence,
             "index_version": version,
             "document_count": len({e["citation"]["document_id"] for e in evidence}),
+            "conflicts": _detect_conflicts(evidence, query),
         }
 
     result["cache_hit"] = False

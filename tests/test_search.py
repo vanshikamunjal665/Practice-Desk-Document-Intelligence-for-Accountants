@@ -43,3 +43,32 @@ def test_search_is_limited_to_one_document_when_requested(client, workspace):
     }).json()
     for evidence in result["evidence"]:
         assert evidence["citation"]["document_id"] == workspace["docs"]["notice"]["id"]
+
+
+def test_generic_document_question_returns_no_answer(client, workspace):
+    result = ask(
+        client,
+        workspace["token"],
+        workspace["firm_id"],
+        workspace["clients"]["recovery"],
+        "what is this document about",
+    )
+    assert result["answer"] == "Not found in the indexed documents."
+    assert result["evidence"] == []
+
+
+def test_context_does_not_cross_documents_and_explicit_conflicts_are_returned(client, workspace):
+    result = ask(
+        client,
+        workspace["token"],
+        workspace["firm_id"],
+        workspace["clients"]["cedar"],
+        "temperature-controlled remedy deadline notice agreement precedence",
+    )
+    assert result["evidence"]
+    agreement_id = workspace["docs"]["agreement"]["id"]
+    for evidence in result["evidence"]:
+        if evidence["citation"]["document_id"] == agreement_id:
+            assert "[evidence]" in evidence["context"]
+            assert "calendar" in evidence["snippet"].lower() or "deadline" in evidence["snippet"].lower()
+    assert result.get("conflicts")

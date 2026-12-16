@@ -61,6 +61,166 @@ def _number(value: str | None) -> float | None:
         return None
 
 
+def _union_bbox(lines: list[tuple[int, str, list[float]]]) -> list[float]:
+    boxes = [bbox for _, _, bbox in lines if len(bbox) == 4]
+    if not boxes:
+        return []
+    return [
+        min(box[0] for box in boxes),
+        min(box[1] for box in boxes),
+        max(box[2] for box in boxes),
+        max(box[3] for box in boxes),
+    ]
+
+
+def _row_ref(document_id: int, page: int, lines: list[tuple[int, str, list[float]]], anchor: str) -> dict[str, Any]:
+    bbox = _union_bbox(lines)
+    return {
+        "document_id": document_id,
+        "page": page,
+        "bbox": bbox,
+        "anchor": anchor[:160],
+        "kind": "table_row",
+    }
+
+
+def _text_line_items(
+    document_id: int, entries: list[tuple[int, str, list[float]]]
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract simple unruled invoice rows from text/OCR lines.
+
+    pdfplumber cannot always find a table when a document is laid out with
+    positioned text or when OCR returns one line per row. In that case the
+    line bboxes still provide enough structure for common invoice columns.
+    Rows are only emitted when the required values are unambiguous; otherwise
+    an explicit warning is returned rather than inventing a value.
+    """
+    warnings: list[dict[str, Any]] = []
+    line_items: list[dict[str, Any]] = []
+    header_indexes: list[int] = []
+    for index, (page, text, bbox) in enumerate(entries):
+        lowered = text.lower()
+        nearby = " ".join(item[1].lower() for item in entries[index : index + 8])
+        if "description" in lowered and ("amount" in nearby or "taxable" in nearby):
+            header_indexes.append(index)
+
+    for header_index in header_indexes:
+        page, header_text, header_bbox = entries[header_index]
+        header_y = float(header_bbox[1]) if len(header_bbox) == 4 else None
+        # Positioned text PDFs expose one header per column. OCR often exposes
+        # one combined header, which is handled by the row regex below.
+        column_x: dict[str, float] = {}
+        for _, text, bbox in entries[header_index : header_index + 8]:
+            if len(bbox) != 4:
+                continue
+            lowered = text.lower().strip()
+            for key, labels in {
+                "description": ("description", "item", "goods"),
+                "quantity": ("qty", "quantity"),
+                "unit_price": ("unit price", "rate", "price"),
+                "amount": ("amount", "taxable", "line total"),
+            }.items():
+                if lowered in labels or any(lowered.startswith(label) for label in labels):
+                    column_x.setdefault(key, float(bbox[0]))
+
+        # OCR row form: description, quantity, unit price, amount.
+        simple_row = re.compile(
+            r"^(?P<description>.+?)\s+(?P<quantity>\d+(?:\.\d+)?)\s+"
+            r"(?P<unit_price>\d[\d,]*\.\d{2})\s+(?P<amount>\d[\d,]*\.\d{2})$"
+        )
+        gst_row = re.compile(
+            r"^(?P<sku>[A-Z0-9][A-Z0-9_-]*)\s+(?P<description>.+?)\s+"
+            r"(?P<hsn>\d{4})\s+(?P<quantity>\d+)\s*(?P<uom>[A-Za-z]+)\s+"
+            r"(?P<unit_price>\d[\d,]*\.\d{2})\s+\d+(?:\.\d+)?%\s+"
+            r"(?P<amount>\d[\d,]*\.\d{2})$",
+            re.IGNORECASE,
+        )
+        row_index = 0
+        grouped: list[list[tuple[int, str, list[float]]]] = []
+        if header_y is None or len(column_x) < 4:
+            for candidate in entries[header_index + 1 :]:
+                if candidate[0] != page:
+                    break
+                match = simple_row.match(candidate[1]) or gst_row.match(candidate[1])
+                if match:
+                    values = match.groupdict()
+                    line_items.append(
+                        {
+                            "page_number": page,
+                            "row_index": row_index,
+                            "sku": values.get("sku"),
+                            "description": values["description"].strip(),
+                            "quantity": values["quantity"],
+                            "unit_price": values["unit_price"],
+                            "amount": values["amount"],
+                            "source_ref": _row_ref(document_id, page, [candidate], values["description"]),
+                        }
+                    )
+                    row_index += 1
+                elif any(candidate[1].lower().startswith(prefix) for prefix in (
+                    "subtotal", "handling", "amount due", "printed total", "total", "net taxable",
+                )):
+                    break
+            continue
+
+        # Group positioned lines by their y coordinate.
+        for candidate in entries[header_index + 1 :]:
+            if candidate[0] != page:
+                break
+            bbox = candidate[2]
+            if len(bbox) != 4 or float(bbox[1]) <= header_y:
+                continue
+            if candidate[1].lower().startswith((
+                "subtotal", "handling", "amount due", "printed total", "total",
+                "net taxable", "tax and settlement",
+            )):
+                break
+            y = float(bbox[1])
+            if not grouped or abs(y - float(grouped[-1][0][2][1])) > 4:
+                grouped.append([candidate])
+            else:
+                grouped[-1].append(candidate)
+
+        for row_lines in grouped:
+            row_lines.sort(key=lambda item: item[2][0] if len(item[2]) == 4 else 0)
+            cells: dict[str, tuple[int, str, list[float]]] = {}
+            starts = sorted((x, key) for key, x in column_x.items())
+            for line in row_lines:
+                if len(line[2]) != 4:
+                    continue
+                x = float(line[2][0])
+                preceding = [key for start, key in starts if x >= start - 8]
+                if preceding:
+                    cells[preceding[-1]] = line
+            description_line = cells.get("description")
+            amount_line = cells.get("amount")
+            if not description_line or not amount_line:
+                continue
+            line_items.append(
+                {
+                    "page_number": page,
+                    "row_index": row_index,
+                    "sku": None,
+                    "description": description_line[1],
+                    "quantity": cells.get("quantity", (page, None, []))[1],
+                    "unit_price": cells.get("unit_price", (page, None, []))[1],
+                    "amount": amount_line[1],
+                    "source_ref": _row_ref(document_id, page, row_lines, description_line[1]),
+                }
+            )
+            row_index += 1
+
+    # Deduplicate rows found by multiple header candidates.
+    unique: dict[tuple[int, str, str], dict[str, Any]] = {}
+    for item in line_items:
+        key = (item["page_number"], item["description"], str(item["amount"]))
+        unique.setdefault(key, item)
+    line_items = list(unique.values())
+    for index, item in enumerate(line_items):
+        item["row_index"] = index
+    return line_items, warnings
+
+
 def parse_invoice(
     document_id: int, pages: list[dict[str, Any]], tables: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -75,10 +235,16 @@ def parse_invoice(
         fields[name] = result or {"value": None, "page": None, "source_ref": {}}
 
     # Label-driven fields that work across several invoice layouts.
-    add("vendor", _first_match(entries, r"^(?:Legal\s+name|Vendor|Seller|Supplier)\s*[:\-]\s*(.+)$"))
+    add(
+        "vendor",
+        _first_match(
+            entries,
+            r"^(?:Legal\s+name|Vendor|Seller|Supplier)\s*[:\-]\s*(.+?)(?=\s+(?:Document\s+no\.?|GSTIN|Branch|Trade\s+name|$))",
+        ),
+    )
     add("invoice_number", _first_match(
         entries,
-        r"\b(?:Document\s+no\.?|Invoice\s+no\.?|Invoice\s+number|Invoice)\b\s*[:#\-]?\s*([A-Z0-9\-/]*\d[A-Z0-9\-/]*)",
+            r"\b(?:Document\s+no\.?|Invoice\s+no\.?|Invoice\s+number|Invoice)\s*[:#\-]?\s*([A-Z0-9\-/]*\d[A-Z0-9\-/]*)",
     ))
     add("date", _first_match(entries, r"\b(\d{2}\s+[A-Za-z]{3,}\s+\d{4}|\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})\b"))
     add("currency", _first_match(entries, r"\b(INR|USD|EUR|GBP|AUD|CAD)\b"))
@@ -112,7 +278,10 @@ def parse_invoice(
         r"billing location|po|ack|delivery|terms|reverse|reference|location|name)\b",
         re.IGNORECASE,
     )
-    NAME_LABEL = re.compile(r"^(?:Legal\s+name|Name)\s*[:\-]\s*(.+)$", re.IGNORECASE)
+    NAME_LABEL = re.compile(
+        r"^(?:Legal\s+name|Name)\s*[:\-]\s*(.+?)(?=\s+(?:Legal\s+name|Name)\s*:|$)",
+        re.IGNORECASE,
+    )
 
     def party_of(text: str) -> str | None:
         # Standalone headers only: a line like "Manufacturer: Foo" is a
@@ -146,7 +315,10 @@ def parse_invoice(
                 best = score
         return best[2] if best else "unspecified"
 
+    ambiguous_party_pages: set[int] = set()
     for index, (page, text, bbox) in enumerate(entries):
+        if text.upper().count("BILL TO") and text.upper().count("CONSIGNEE"):
+            ambiguous_party_pages.add(page)
         party = owner_of(page, bbox)
         if party == "unspecified" or fields.get(party, {}).get("value"):
             continue
@@ -167,17 +339,48 @@ def parse_invoice(
             "source_ref": _ref(document_id, page, bbox, text),
         }
 
+        # OCR frequently returns two adjacent party names on one line. The
+        # labels establish the order, so split only the explicitly labelled
+        # Name values and flag the layout for review.
+        names = re.findall(
+            r"(?:Legal\s+name|Name)\s*[:\-]\s*(.+?)(?=\s+(?:Legal\s+name|Name)\s*:|$)",
+            text,
+            re.IGNORECASE,
+        )
+        if len(names) >= 2 and page in ambiguous_party_pages:
+            fields["bill_to"] = {
+                "value": names[0].strip(),
+                "page": page,
+                "source_ref": _ref(document_id, page, bbox, text),
+            }
+            fields["consignee"] = {
+                "value": names[1].strip(),
+                "page": page,
+                "source_ref": _ref(document_id, page, bbox, text),
+            }
+            warnings.append(
+                {
+                    "code": "AMBIGUOUS_PARTY_LAYOUT",
+                    "message": "Adjacent party columns were OCR'd on one line; review the source image.",
+                    "page": page,
+                    "source_ref": _ref(document_id, page, bbox, text),
+                }
+            )
+
     # GSTINs are attributed to the aligned party header; no relationship
     # between parties is inferred from proximity.
+    buyer_seen: set[int] = set()
     for page, text, bbox in entries:
         if party_of(text):
+            if "BILL TO" in text.upper() or "BUYER" in text.upper():
+                buyer_seen.add(page)
             continue
         gst = re.search(r"GSTIN\s*(?:sample)?\s*[:\-]?\s*([A-Za-z0-9\-]{8,})", text, re.IGNORECASE)
         if gst:
             registrants.append(
                 {
                     "identifier": gst.group(1).strip(),
-                    "registrant": owner_of(page, bbox),
+                    "registrant": "bill_to" if page in buyer_seen else owner_of(page, bbox),
                     "page": page,
                     "source_ref": _ref(document_id, page, bbox, text),
                 }
@@ -256,6 +459,10 @@ def parse_invoice(
                     },
                 }
             )
+
+    if not line_items:
+        line_items, text_item_warnings = _text_line_items(document_id, entries)
+        warnings.extend(text_item_warnings)
 
     reported = _number(fields["total"].get("value"))
     amounts = [_number(item["amount"]) for item in line_items]

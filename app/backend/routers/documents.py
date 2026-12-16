@@ -8,6 +8,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse, Response
+from PIL import Image
 
 from .. import auth, config, db, security
 from ..schemas import MessageResponse
@@ -15,6 +16,22 @@ from ..services import storage
 from ..services.worker import worker
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
+
+
+def _validate_signature(data: bytes, extension: str) -> str | None:
+    """Validate content signatures while preserving async corrupt-PDF testing."""
+    if extension == ".pdf":
+        return None if data.startswith(b"%PDF-") else "Invalid PDF signature"
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image.verify()
+            actual = (image.format or "").upper()
+        expected = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG"}[extension]
+        if actual != expected:
+            return f"File signature is {actual or 'unknown'}, expected {expected}"
+    except (OSError, ValueError):
+        return "Unreadable image file"
+    return None
 
 
 def _doc_view(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
@@ -62,6 +79,10 @@ async def upload_documents(
             continue
         if len(data) > config.MAX_FILE_BYTES:
             results.append({"name": name, "accepted": False, "error": "File too large"})
+            continue
+        signature_error = _validate_signature(data, ext)
+        if signature_error:
+            results.append({"name": name, "accepted": False, "error": signature_error})
             continue
         digest = storage.sha256_bytes(data)
         with db.write_lock:
@@ -278,16 +299,22 @@ def document_page_image(
         with pymupdf.open(str(path)) as pdf:
             if page > pdf.page_count:
                 raise HTTPException(status_code=404, detail="Page not found")
-            pixmap = pdf[page - 1].get_pixmap(dpi=110, alpha=False)
+            render_dpi = 110
+            pixmap = pdf[page - 1].get_pixmap(dpi=render_dpi, alpha=False)
             image = Image.frombytes("RGB", [pixmap.width, pixmap.height], pixmap.samples)
+            # Extraction bboxes are stored in PDF points. The rendered image
+            # is in pixels, so convert before drawing the citation rectangle.
+            bbox_scale = render_dpi / 72.0
     else:
         if page != 1:
             raise HTTPException(status_code=404, detail="Page not found")
         image = Image.open(path).convert("RGB")
+        bbox_scale = 1.0
     if bbox:
         try:
             coords = [float(value) for value in bbox.split(",")]
             if len(coords) == 4:
+                coords = [value * bbox_scale for value in coords]
                 draw = ImageDraw.Draw(image)
                 draw.rectangle(coords, outline="red", width=3)
         except ValueError:

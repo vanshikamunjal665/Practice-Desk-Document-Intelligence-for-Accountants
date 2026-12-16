@@ -38,3 +38,20 @@ def test_duplicate_scope_is_per_client(client, workspace):
     token, firm_id = workspace["token"], workspace["firm_id"]
     result = upload(client, token, firm_id, workspace["clients"]["juniper"], TEXT_FIXTURE)
     assert result["duplicate"] is False
+
+
+def test_invalid_file_signature_is_rejected(client, workspace):
+    token, firm_id = workspace["token"], workspace["firm_id"]
+    response = client.post(
+        "/api/documents/upload",
+        headers={"X-Session-Token": token},
+        data={
+            "firm_id": str(firm_id),
+            "client_id": str(workspace["clients"]["recovery"]),
+        },
+        files=[("files", ("not-a-pdf.pdf", b"not a PDF", "application/pdf"))],
+    )
+    assert response.status_code == 202
+    item = response.json()["documents"][0]
+    assert item["accepted"] is False
+    assert item["error"] == "Invalid PDF signature"

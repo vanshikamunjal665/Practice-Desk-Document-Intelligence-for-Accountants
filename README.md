@@ -176,7 +176,7 @@ curl -X POST http://localhost:8000/api/search `
    - `PRACTICE_DESK_MAX_FILE_MB=25`, `PRACTICE_DESK_MAX_ATTEMPTS=3`
    - `TESSERACT_CMD` only if the Nixpacks image does not put `tesseract` on `PATH`
 5. `railway.json` starts `uvicorn app.backend.main:app --host 0.0.0.0 --port $PORT` and checks `/api/health`.
-6. Tesseract must be available in the build image (Nixpacks detects it from the system package list; add a Nixpacks config if the plan's image lacks it). OCR pages fail with a clear `extraction` error if the binary is missing; text PDFs continue to work.
+6. Tesseract is installed by `nixpacks.toml` for Railway builds. OCR pages fail with a clear `extraction` error if the binary is unavailable at runtime; text PDFs continue to work.
 7. Free-plan limits: use one small instance, a volume within the free allowance, and keep files ≤25 MB. The in-memory TF-IDF index is rebuilt from SQLite after each restart (no paid cache or vector database).
 
 **Local check of production paths:** set `PRACTICE_DESK_DATA_DIR=/data` (or production flag) and confirm `GET /api/health` reports `/data/practice_desk.db`.

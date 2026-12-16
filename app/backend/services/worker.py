@@ -59,18 +59,25 @@ class ProcessingWorker:
                                WHERE id=?""",
                             (doc_id,),
                         )
+                        conn.execute(
+                            """UPDATE jobs SET status='failed', finished_at=datetime('now'),
+                               last_error='Retry limit reached after restart'
+                               WHERE document_id=?""",
+                            (doc_id,),
+                        )
                     else:
                         conn.execute(
                             """UPDATE documents SET status='queued', extraction_status='queued',
                                indexing_status='queued' WHERE id=?""",
                             (doc_id,),
                         )
-                    conn.execute(
-                        "UPDATE jobs SET status='queued', last_error='Recovered after restart' WHERE document_id=?",
-                        (doc_id,),
-                    )
+                        conn.execute(
+                            "UPDATE jobs SET status='queued', last_error='Recovered after restart' WHERE document_id=?",
+                            (doc_id,),
+                        )
                     conn.commit()
-                self.enqueue(doc_id)
+                if attempts < int(row["max_attempts"]):
+                    self.enqueue(doc_id)
 
     # ---------- public helpers ----------
     def enqueue(self, document_id: int) -> None:
