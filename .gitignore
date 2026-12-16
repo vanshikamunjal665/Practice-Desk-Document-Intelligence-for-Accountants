@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local data and uploaded private documents (never commit)
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+uploads/
+extracted/
+
+# Secrets and local configuration
+.env
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Generated evaluation output (optional to regenerate)
+# evaluation/RESULTS.md is committed on purpose; raw JSON is not.
+evaluation/results.json
+
+# Demo fixtures are supplied as test data and are intentionally committed.
+!demo_data/**

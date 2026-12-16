@@ -1,0 +1,45 @@
+"""Retrieval relevance, clause citation and honest no-answer behaviour."""
+
+
+def ask(client, token, firm_id, client_id, query):
+    response = client.post("/api/search", headers={"X-Session-Token": token}, json={
+        "firm_id": firm_id, "client_id": client_id, "query": query, "top_k": 5,
+    })
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_24_page_agreement_clause_is_found_on_correct_page(client, workspace):
+    token, firm_id = workspace["token"], workspace["firm_id"]
+    client_id = workspace["clients"]["cedar"]
+    pages = client.get(f"/api/documents/{workspace['docs']['agreement']['id']}/pages",
+                       headers={"X-Session-Token": token}).json()
+    assert len(pages) == 24
+    result = ask(client, token, firm_id, client_id,
+                 "claim deadline for a delayed temperature-controlled shipment")
+    assert result["evidence"], result
+    top = result["evidence"][0]
+    assert 10 <= top["citation"]["page"] <= 20
+    assert "temperature-controlled" in top["snippet"].lower()
+    assert top["citation"]["document_id"] == workspace["docs"]["agreement"]["id"]
+    assert top["citation"]["label"].endswith(f"p.{top['citation']['page']}")
+    assert "context" in top and top["context"]
+
+
+def test_insufficient_evidence_returns_fixed_no_answer(client, workspace):
+    result = ask(client, token=workspace["token"], firm_id=workspace["firm_id"],
+                 client_id=workspace["clients"]["cedar"],
+                 query="quarterly cricket scorecard for the year 1998")
+    assert result["answer"] == "Not found in the indexed documents."
+    assert result["evidence"] == []
+
+
+def test_search_is_limited_to_one_document_when_requested(client, workspace):
+    token, firm_id = workspace["token"], workspace["firm_id"]
+    result = client.post("/api/search", headers={"X-Session-Token": token}, json={
+        "firm_id": firm_id, "client_id": workspace["clients"]["cedar"],
+        "query": "temperature-controlled shipment deadline",
+        "document_id": workspace["docs"]["notice"]["id"], "top_k": 5,
+    }).json()
+    for evidence in result["evidence"]:
+        assert evidence["citation"]["document_id"] == workspace["docs"]["notice"]["id"]
