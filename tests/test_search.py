@@ -57,6 +57,21 @@ def test_generic_document_question_returns_no_answer(client, workspace):
     assert result["evidence"] == []
 
 
+def test_supplier_manufacturer_query_returns_compact_role_passages(client, workspace):
+    result = ask(
+        client, workspace["token"], workspace["firm_id"],
+        workspace["clients"]["meridian"],
+        "Who supplied the steel and who manufactured it, and what GSTIN is listed?",
+    )
+    assert result["evidence"], result
+    text = result["answer"]
+    assert "Rivetlane Metals Distribution" in text
+    assert "Arcbeam Rolling Works" in text
+    assert "GSTIN" in text.upper()
+    # The answer should not be the complete invoice/table chunk.
+    assert len(text) < 1200
+
+
 def test_context_does_not_cross_documents_and_explicit_conflicts_are_returned(client, workspace):
     result = ask(
         client,

@@ -231,9 +231,15 @@ def upload_page(me: dict) -> None:
         st.warning("Select a client workspace first.")
         return
     st.caption(f"Uploading into {active_firm_name(me)} / {active_client_name(me)}")
-    files = st.file_uploader("PDF, PNG or JPEG (max 25 MB each, 50 PDFs per workspace)",
-                             type=["pdf", "png", "jpg", "jpeg"], accept_multiple_files=True)
-    if files and st.button("Upload and queue processing"):
+    # A workspace-specific key prevents Streamlit from carrying the browser's
+    # file selection into a different firm/client after a sidebar switch.
+    workspace_key = f"{firm_id}:{client_id}"
+    files = st.file_uploader(
+        "PDF, PNG or JPEG (max 25 MB each, 50 PDFs per workspace)",
+        type=["pdf", "png", "jpg", "jpeg"], accept_multiple_files=True,
+        key=f"upload_files_{workspace_key}",
+    )
+    if files and st.button("Upload and queue processing", key=f"upload_submit_{workspace_key}"):
         payload = [("files", (f.name, f.getvalue(), f.type or "application/octet-stream")) for f in files]
         result = call("POST", "/api/documents/upload",
                       data={"firm_id": firm_id, "client_id": client_id}, files=payload)
@@ -317,7 +323,13 @@ def extracted_page(me: dict) -> None:
     fields = {f["name"]: f["value"] for f in data["invoice_fields"]}
     col1, col2 = st.columns(2)
     for idx, (key, value) in enumerate(fields.items()):
-        (col1 if idx % 2 == 0 else col2).text_input(key, value if value is not None else "—", key=f"f_{key}", disabled=True)
+        # Include the document id in widget identity. Otherwise Streamlit
+        # reuses the old text_input state when only the selected document
+        # changes, making the viewer display fields from the prior document.
+        (col1 if idx % 2 == 0 else col2).text_input(
+            key, value if value is not None else "—",
+            key=f"f_{doc['id']}_{key}", disabled=True,
+        )
     st.subheader("Line items")
     if data["line_items"]:
         st.dataframe(pd.DataFrame(data["line_items"]).drop(columns=["source_ref"], errors="ignore"), use_container_width=True)

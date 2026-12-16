@@ -112,7 +112,77 @@ def _sentences(text: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
+def _role_query(query: str) -> bool:
+    terms = set(re.findall(r"[a-z0-9]+", query.lower()))
+    return bool(terms & {
+        "supplier", "supplied", "seller", "vendor", "distributor",
+        "manufacturer", "manufactured", "gst", "gstin", "registrant",
+    })
+
+
+def _retrieval_query(query: str) -> str:
+    """Add lexical role variants because TF-IDF does not stem words."""
+    if not _role_query(query):
+        return query
+    terms = set(re.findall(r"[a-z0-9]+", query.lower()))
+    expansions: list[str] = []
+    if terms & {"supplier", "supplied", "seller", "vendor", "distributor"}:
+        expansions.extend(("supplier", "seller", "vendor", "distributor", "legal name"))
+    if terms & {"manufacturer", "manufactured"}:
+        expansions.extend(("manufacturer", "manufactured by"))
+    if terms & {"gst", "gstin", "registrant"}:
+        expansions.extend(("GSTIN", "GST registrant"))
+    return f"{query} {' '.join(expansions)}"
+
+
+def _role_passages(text: str) -> list[str]:
+    """Extract compact role-labelled passages from invoice-like text.
+
+    Invoice OCR often puts all fields and line items in one chunk. For
+    supplier/manufacturer questions, returning that whole chunk is both noisy
+    and likely to bury the answer. Prefer lines containing the requested
+    party labels, with a bounded fallback for OCR that lost line breaks.
+    """
+    labels = (
+        r"supplier", r"seller", r"vendor", r"distributor", r"legal\s+name",
+        r"manufacturer", r"manufactured\s+by", r"gstin", r"gst\s+registrant",
+    )
+    label_re = "|".join(labels)
+    passages: list[str] = []
+    for line in re.split(r"[\r\n]+", text):
+        line = re.sub(r"\s+", " ", line).strip(" \t|")
+        if line and re.search(rf"\b(?:{label_re})\b", line, re.I):
+            passages.append(line[:240])
+    if passages:
+        return passages
+    # Some PDF extractors flatten a page. Capture the value up to the next
+    # known label or a safe length rather than returning the entire chunk.
+    flat = re.sub(r"\s+", " ", text).strip()
+    pattern = re.compile(
+        rf"\b(?:{label_re})\b\s*[:/\\-]?\s*"
+        rf"(.{{1,160}}?)(?=\s+\b(?:{label_re})\b\s*[:/\\-]?|[.;]|$)",
+        re.I,
+    )
+    return [m.group(0).strip() for m in pattern.finditer(flat)]
+
+
+def _focused_snippet(query: str, text: str) -> str:
+    if not _role_query(query):
+        return text
+    passages = _role_passages(text)
+    return " ".join(passages[:6]) if passages else text
+
+
 def _answer_text(query: str, evidence: list[dict[str, Any]]) -> str:
+    if _role_query(query):
+        passages = []
+        for item in evidence:
+            passages.extend(_role_passages(item["snippet"]))
+        if passages:
+            # Preserve distinct labelled facts while avoiding repeated table
+            # rows and unrelated invoice content.
+            unique = list(dict.fromkeys(passages))
+            return " ".join(unique[:6])
     tokens = {t for t in re.findall(r"[a-z0-9]+", query.lower()) if t not in STOPWORDS and len(t) > 2}
     candidates: list[tuple[int, int, str, dict[str, Any]]] = []
     for rank, item in enumerate(evidence):
@@ -230,7 +300,7 @@ def search(
         id_to_position = {c["id"]: i for i, c in enumerate(index["chunks"])}
         positions = [id_to_position[c["id"]] for c in chunks]
         matrix = index["matrix"][positions]
-        query_vector = index["vectorizer"].transform([query])
+        query_vector = index["vectorizer"].transform([_retrieval_query(query)])
         scores = cosine_similarity(query_vector, matrix)[0]
         order = np.argsort(-scores)[:top_k]
         evidence: list[dict[str, Any]] = []
@@ -252,7 +322,7 @@ def search(
             evidence.append(
                 {
                     "score": round(score, 4),
-                    "snippet": chunk["text"],
+                    "snippet": _focused_snippet(query, chunk["text"]),
                     "citation": citation,
                     "context": _context_for(chunks, int(idx)),
                 }
