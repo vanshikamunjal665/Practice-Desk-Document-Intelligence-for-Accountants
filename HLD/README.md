@@ -6,16 +6,19 @@
 flowchart LR
     U[Accountant / Client user] -->|HTTPS| S[Streamlit Community Cloud]
     S -->|HTTP JSON + X-Session-Token| A[FastAPI on Railway]
-    A --> DB[(SQLite on /data volume)]
-    A --> F[(Original files /data/uploads)]
-    A --> E[(Extracted JSON /data/extracted)]
-    A --> W[In-process worker thread + queue]
-    W --> DB
-    W --> F
-    W --> P[PyMuPDF / pdfplumber / Tesseract + Pillow]
-    P --> W
-    A --> I[(TF-IDF index per firm+client, rebuilt from SQLite)]
-    A --> C[(SQLite query cache + chat history)]
+    subgraph TENANT["Every request is scoped to authorised (firm, client)"]
+        A --> Z{Membership + assignment check}
+        Z --> DB[(SQLite on /data volume)]
+        Z --> F[(Original files /data/uploads)]
+        Z --> E[(Extracted JSON /data/extracted)]
+        Z --> W[In-process worker thread + queue]
+        W --> DB
+        W --> F
+        W --> P[PyMuPDF / pdfplumber / Tesseract + Pillow]
+        P --> W
+        Z --> I[(TF-IDF + structured role evidence per firm+client)]
+        Z --> C[(SQLite query cache + chat history per firm+client)]
+    end
 ```
 
 Two separate deployables: the UI is static-ish Streamlit with no database access; the API owns all state and all authorization. GitHub is the source of truth. Railway supplies the persistent `/data` volume required by SQLite and uploaded documents.
@@ -32,11 +35,11 @@ See `processing-flow.md`. Summary: validate type/size → SHA-256 dedupe within 
 
 ## Background processing design
 
-One daemon thread consumes a `queue.Queue`. Status lives in SQLite (`documents.status`, `extraction_status`, `indexing_status`, `jobs.status`), so interrupted jobs are recovered on restart. Failures are caught per job; automatic retries are bounded by `max_attempts` (default 3). A user-triggered retry starts a fresh bounded processing cycle. Partial extraction output is deleted inside the same transaction before re-insertion, so retry cannot duplicate records.
+One daemon thread consumes a `queue.Queue`. Status lives in SQLite (`documents.status`, `extraction_status`, `indexing_status`, `jobs.status`), so interrupted jobs are recovered on restart. Failures are caught per job; automatic retries are bounded by `max_attempts` (default 3). A user-triggered retry resets `attempts` to zero and starts another automatic retry cycle; therefore manual retries can be repeated and are not globally bounded by the application. Partial extraction output is deleted inside the same transaction before re-insertion, so retry cannot duplicate records.
 
 ## Production scaling assumptions
 
-See `scaling-and-costs.md`. Prototype assumptions: hundreds of concurrent users, tens of thousands of documents, mostly small invoices, a few long agreements, and bursty uploads around filing week.
+See `scaling-and-costs.md`. The current prototype is intentionally small; the concurrent-user, document-volume and upload figures in that file are proposed planning assumptions for a future scaled architecture, not measured deployed capacity.
 
 ## Backlog monitoring
 
@@ -44,6 +47,8 @@ See `scaling-and-costs.md`. Prototype assumptions: hundreds of concurrent users,
 - Alert when queue depth grows for more than 10 minutes or when median time from upload to Ready exceeds an agreed SLO (e.g., 2 minutes for text PDFs, 5 minutes for OCR).
 - Track per-document `attempts`, `error` and stage (`extraction:` / `indexing:`) to detect a failing dependency early.
 - Track p95 search latency and cache hit rate; a falling hit rate can indicate excessive index churn.
+
+The table in `scaling-and-costs.md` explicitly separates the **current prototype** from a **proposed future architecture**. The current implementation is one Railway process, one in-process worker, SQLite and a local persistent volume; the thousands-of-accountants figures are planning assumptions only, not claimed deployed capacity.
 
 ## OCR resource limits
 

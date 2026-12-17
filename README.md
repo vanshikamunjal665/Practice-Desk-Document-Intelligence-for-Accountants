@@ -2,7 +2,11 @@
 
 Practice Desk is a small, end-to-end full-stack application for accounting practices. Firms sign up, create isolated client workspaces, upload invoices/notices/agreements, inspect structured extraction, and ask evidence-backed questions with page citations. It uses only Python, Streamlit, FastAPI, SQLite, PyMuPDF, pdfplumber, Tesseract OCR, Pillow, pandas, scikit-learn TF-IDF and bcrypt — no paid AI APIs, no external databases and no queues/services to operate.
 
-**Status:** working prototype. It has **not** been deployed to Railway or Streamlit Community Cloud by this repository. Deployment files and exact steps are provided below.
+**Status:** working prototype with a deployed demo. The backend is deployed on Railway and the Streamlit frontend is deployed on Streamlit Community Cloud. Deployment instructions below are retained for reproducibility.
+
+**Public repository:** <https://github.com/vanshikamunjal665/Practice-Desk-Document-Intelligence-for-Accountants>
+
+**Audited `main` commit:** `371702203696702a55d747d6651083368e0eeda6`
 
 ---
 
@@ -46,7 +50,7 @@ Practice-Desk/
 Python 3.10+ is required (tested with 3.12).
 
 ```powershell
-cd C:\Users\<YOUR_USERNAME>\Desktop\Practice-Desk
+cd C:\Users\<YOUR_USERNAME>\Desktop\Practice-Desk-Document-Intelligence-for-Accountants
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -96,9 +100,9 @@ To seed the demo fixtures as real uploads (jobs process in the background):
 python -m app.backend.seed --documents
 ```
 
-## 4. Demo credentials
+## 4. Demo users
 
-Seed with `python -m app.backend.seed` first. **Password for every demo user: `DemoPass123!`**
+Run `python -m app.backend.seed` first to create the demo users. Demo credentials are intentionally not documented in the public repository; use temporary credentials supplied through the private submission channel, or choose local credentials when creating a practice.
 
 | Email | Firm | Role / access |
 |---|---|---|
@@ -112,7 +116,7 @@ Seed with `python -m app.backend.seed` first. **Password for every demo user: `D
 | `owner@summit.demo` | Summit Bookkeeping | Separate firm owner |
 | `accountant@summit.demo` | Summit Bookkeeping | Separate firm accountant |
 
-Change these passwords before making a public deployment.
+Never commit demo passwords, session tokens or Streamlit secrets.
 
 ## 5. Tests and evaluation
 
@@ -140,7 +144,7 @@ Base URL: `http://localhost:8000`. All endpoints except `/api/health`, `/api/aut
 | POST | `/api/documents/upload` | Batch upload, dedupe, enqueue (202) |
 | GET | `/api/documents?firm_id&client_id` | Metadata and all three statuses |
 | GET | `/api/documents/{id}` / `/pages` / `/extracted` | Metadata, transcription, structured data |
-| POST | `/api/documents/{id}/retry` | Safe bounded retry of a failed job |
+| POST | `/api/documents/{id}/retry` | Retry a failed job; each processing cycle has the configured automatic attempt bound |
 | GET | `/api/documents/{id}/file` | Original file (authorised) |
 | GET | `/api/documents/{id}/page-image?page&bbox` | Cited page with optional highlight |
 | POST | `/api/search` | Ranked evidence and answer |
@@ -176,7 +180,7 @@ curl -X POST http://localhost:8000/api/search `
    - `PRACTICE_DESK_MAX_FILE_MB=25`, `PRACTICE_DESK_MAX_ATTEMPTS=3`
    - `TESSERACT_CMD` only if the Nixpacks image does not put `tesseract` on `PATH`
 5. `railway.json` starts `uvicorn app.backend.main:app --host 0.0.0.0 --port $PORT` and checks `/api/health`.
-6. Tesseract is installed by `nixpacks.toml` for Railway builds. OCR pages fail with a clear `extraction` error if the binary is unavailable at runtime; text PDFs continue to work.
+6. The Railway build image installs Tesseract. OCR pages fail with a clear `extraction` error if the binary is unavailable at runtime; text PDFs continue to work.
 7. Free-plan limits: use one small instance, a volume within the free allowance, and keep files ≤25 MB. The in-memory TF-IDF index is rebuilt from SQLite after each restart (no paid cache or vector database).
 
 **Local check of production paths:** set `PRACTICE_DESK_DATA_DIR=/data` (or production flag) and confirm `GET /api/health` reports `/data/practice_desk.db`.
@@ -210,6 +214,6 @@ curl -X POST http://localhost:8000/api/search `
 - TF-IDF is lexical: it retrieves evidence well but does not reason across documents. Answers are extractive; conflicting passages are both shown rather than resolved.
 - One in-process worker bounds OCR work; it is intentionally simple. For thousands of accountants, shard by firm into bounded worker pools and move the index/caches to a shared service (see `HLD/`).
 - Streamlit Community Cloud sleeps idle apps; the first request after sleep may be slow. Railway free-tier volume limits apply.
-- The demo seed uses obvious passwords — change them before public deployment.
+- The demo seed is for local/demo use only. Keep credentials private and rotate any temporary demo credentials before sharing access.
 
 See `HLD/` and `LLD/` for design detail and `evaluation/RESULTS.md` for actual test outcomes.

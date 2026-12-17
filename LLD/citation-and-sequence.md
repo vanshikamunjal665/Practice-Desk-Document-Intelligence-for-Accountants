@@ -2,15 +2,15 @@
 
 ## Chunk → citation mapping
 
-1. `pages.lines_json` stores each extracted line with a 1-based page number and a bounding box (PDF points for text pages, scaled image pixels for OCR).
+1. `pages.lines_json` stores each extracted line with a 1-based page number and a bounding box. Selectable PDF text uses PyMuPDF PDF points with origin at the page's top-left. OCR rendered from a PDF is initially measured in image pixels, then scaled to the PDF page rectangle before persistence. Direct PNG/JPEG uploads retain original image-pixel coordinates because the image dimensions define the page.
 2. `build_chunks()` groups lines into ~900-character overlapping chunks, tracks the most recent section heading (e.g., `13. Schedule C: temperature-controlled shipments`) and unions line boxes into `chunks.bbox_json`.
-3. TF-IDF is fitted on `chunks.text` for Ready documents in one `(firm, client)`. Query cosine similarity ranks chunks, not whole documents, so a clause in the middle of a 24-page agreement competes with an early generic clause on equal terms.
+3. TF-IDF is fitted on `chunks.text` for Ready documents in one `(firm, client)`. Query cosine similarity ranks chunks, not whole documents. Role questions additionally use explicitly labelled structured invoice fields and GST passages, so repeated line items do not replace a bill-to, seller or manufacturer fact.
 4. Each evidence item returns the chunk text (`snippet`), nearby chunks from the same document as `context`, and a `citation` containing document id/name, page, section, bbox, text anchor and a display label. Context never crosses a document boundary.
 5. `/api/documents/{id}/page-image?page&bbox=...` re-renders the original file and draws the bbox rectangle. It rechecks access before serving bytes.
 
 ## Answer policy
 
-- If the best score is below `PRACTICE_DESK_MIN_SCORE`, return exactly `Not found in the indexed documents.`
+- If no structured role fact is available and the best free-text evidence is below `PRACTICE_DESK_MIN_SCORE` or lacks the required lexical overlap, return exactly `Not found in the indexed documents.`
 - Otherwise build an extractive answer from the sentences in the top chunks that overlap the query terms. No facts are invented; conflicting passages are presented as separate evidence items rather than merged.
 - Party roles (`bill_to`, `seller`, `manufacturer`, GST registrant) are separate invoice fields/registrant records. A GSTIN is attributed to the block in which it appears; no relationship is inferred between parties.
 

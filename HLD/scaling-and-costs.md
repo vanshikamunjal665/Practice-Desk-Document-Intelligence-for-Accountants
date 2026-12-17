@@ -1,6 +1,12 @@
 # Scaling Assumptions, Signals and Trade-offs
 
-## Assumptions (prototype → thousands of accountants)
+## Current prototype versus proposed scale architecture
+
+The **current implementation** is a single-process prototype: one Railway service, one in-process worker thread, SQLite on one persistent `/data` volume, local extracted files, and an in-memory per-workspace retrieval index. It is not sized for the planning figures below.
+
+The **planning assumptions and architecture** below are a proposed future design for thousands of accountants. They require separately scaled workers, shared storage, a multi-instance-safe database and a shared or replicated index service; none of those production-scale components is provisioned by this repository.
+
+## Assumptions (prototype → proposed thousands of accountants)
 
 | Dimension | Prototype | Planning assumption for scale |
 |---|---|---|
@@ -44,4 +50,4 @@
 | SQLite query cache | One extra table, easy invalidation | Limited entries; invalidated by index version |
 | No LLM | No API bill and no hallucinated answers | Extractive answers only |
 
-The prototype deliberately stays free-tier friendly. Nothing here is provisioned or deployed automatically.
+The prototype deliberately stays free-tier friendly. Nothing in the proposed scale architecture is provisioned or deployed automatically.

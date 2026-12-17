@@ -35,4 +35,4 @@ sequenceDiagram
 - A new document is not added to the in-memory index until its rows are committed and its status is Ready. Searches during processing only see previously Ready documents.
 - Index version increments on every Ready transition; the query cache key contains that version, so stale evidence cannot be served.
 - Failure in extraction leaves indexing at failed/queued and sets `error="extraction: ..."`. Failure in indexing leaves extraction ready and sets `error="indexing: ..."`.
-- Automatic retry is bounded. A failed job never raises out of the worker loop.
+- Automatic retry is bounded per processing cycle. The manual retry endpoint resets `attempts` to zero, so repeated manual retries are possible; the application does not impose a global manual-retry limit.

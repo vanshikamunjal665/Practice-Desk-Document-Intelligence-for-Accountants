@@ -5,6 +5,18 @@ Checks: **16** · Passed: **16** · Failed: **0**
 
 Each check runs against the real API using the supplied synthetic fixtures. The application does not contain fixture answers; retrieval reads the indexed text.
 
+## Implementation note
+
+Selectable PDF text is extracted with PyMuPDF, tables with pdfplumber, and image or low-text pages with Pillow/Tesseract. The worker persists pages, structured invoice fields, tables, warnings and retrieval chunks before marking a document Ready. Search combines TF-IDF/cosine retrieval with lexical overlap and structured role evidence. Failures are isolated per document; automatic attempts are bounded, while a manual retry starts a new bounded cycle.
+
+## Reproducing this report
+
+From the repository root, install dependencies and Tesseract for OCR checks, then run `python scripts/evaluate.py`. The script uses the real API and supplied fixtures, waits for terminal document states, and writes this report. A missing Tesseract binary causes OCR-dependent checks to fail rather than silently pass.
+
+## Limitations
+
+This is one evaluation run against synthetic fixtures, not a production-scale benchmark. Handwritten OCR and unusual table layouts remain best-effort, and extractive TF-IDF search does not resolve legal conflicts.
+
 | # | Check | Input | Expected | Observed | Result | Explanation |
 |---|---|---|---|---|---|---|
 | 1 | 1. Selectable-text extraction | 01_text_invoice.pdf | Invoice number and vendor appear in page text | 1 page(s); first 120 chars: Invoice JT-2026-014 Northbay Supplies \| 02 Dec 2026 \| Currency: INR SUPPLIER BILL TO Northbay Supplies Juniper Transit 8 | PASS | PyMuPDF should preserve selectable text and party names. |

@@ -18,11 +18,11 @@ stateDiagram-v2
     processing --> ready: extraction + chunks + index version committed
     processing --> queued: transient failure and attempts < max_attempts
     processing --> failed: retry limit reached
-    failed --> queued: manual retry (attempts reset to 0)
+    failed --> queued: manual retry (attempts reset to 0; repeatable)
     queued --> failed: recovered after restart with attempts >= max_attempts
 ```
 
-`max_attempts` defaults to 3. Automatic backoff is capped at 1.5 seconds. There is no infinite loop. Startup recovery resets interrupted `processing`/`queued` rows and enqueues them once.
+`max_attempts` defaults to 3 for each automatic processing cycle. Automatic backoff is capped at 1.5 seconds and there is no infinite automatic loop. The manual retry endpoint resets `attempts` to zero, so a caller can start another bounded cycle repeatedly; the application does not impose a global manual-retry limit. Startup recovery resets interrupted `processing`/`queued` rows and enqueues them once.
 
 ## Failure isolation
 
