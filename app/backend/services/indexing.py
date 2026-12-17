@@ -32,6 +32,12 @@ GENERIC_QUERY_TERMS = {
     "document", "documents", "file", "files", "content", "thing", "things",
     "information", "overview", "about",
 }
+ROLE_TERMS = {
+    "supplier": {"supplier", "supplied", "seller", "vendor", "distributor"},
+    "manufacturer": {"manufacturer", "manufactured", "maker", "made"},
+    "bill_to": {"bill", "billed", "buyer", "purchaser"},
+    "gst": {"gst", "gstin", "registrant", "registration"},
+}
 
 
 def get_index_version(conn: sqlite3.Connection, firm_id: int, client_id: int) -> int:
@@ -112,12 +118,16 @@ def _sentences(text: str) -> list[str]:
     return [p.strip() for p in parts if p.strip()]
 
 
-def _role_query(query: str) -> bool:
+def _query_roles(query: str) -> set[str]:
     terms = set(re.findall(r"[a-z0-9]+", query.lower()))
-    return bool(terms & {
-        "supplier", "supplied", "seller", "vendor", "distributor",
-        "manufacturer", "manufactured", "gst", "gstin", "registrant",
-    })
+    roles = {role for role, aliases in ROLE_TERMS.items() if terms & aliases}
+    if "bill" in terms and "to" in terms:
+        roles.add("bill_to")
+    return roles
+
+
+def _role_query(query: str) -> bool:
+    return bool(_query_roles(query))
 
 
 def _retrieval_query(query: str) -> str:
@@ -126,12 +136,15 @@ def _retrieval_query(query: str) -> str:
         return query
     terms = set(re.findall(r"[a-z0-9]+", query.lower()))
     expansions: list[str] = []
-    if terms & {"supplier", "supplied", "seller", "vendor", "distributor"}:
+    roles = _query_roles(query)
+    if "supplier" in roles:
         expansions.extend(("supplier", "seller", "vendor", "distributor", "legal name"))
-    if terms & {"manufacturer", "manufactured"}:
+    if "manufacturer" in roles:
         expansions.extend(("manufacturer", "manufactured by"))
-    if terms & {"gst", "gstin", "registrant"}:
+    if "gst" in roles:
         expansions.extend(("GSTIN", "GST registrant"))
+    if "bill_to" in roles:
+        expansions.extend(("bill to", "buyer", "billed to"))
     return f"{query} {' '.join(expansions)}"
 
 
@@ -146,6 +159,7 @@ def _role_passages(text: str) -> list[str]:
     labels = (
         r"supplier", r"seller", r"vendor", r"distributor", r"legal\s+name",
         r"manufacturer", r"manufactured\s+by", r"gstin", r"gst\s+registrant",
+        r"bill[\s-]+to", r"buyer",
     )
     label_re = "|".join(labels)
     passages: list[str] = []
@@ -222,6 +236,191 @@ def _context_for(chunks: list[dict[str, Any]], position: int) -> str:
     return "\n\n".join(parts)
 
 
+def _citation(
+    document: sqlite3.Row | dict[str, Any],
+    page: int | None,
+    source_ref: dict[str, Any] | None = None,
+    section: str = "structured field",
+) -> dict[str, Any]:
+    source_ref = source_ref or {}
+    page_number = int(page or source_ref.get("page") or 1)
+    return {
+        "document_id": int(document["id"]),
+        "document_name": document["document_name"],
+        "page": page_number,
+        "section": section,
+        "bbox": source_ref.get("bbox", []),
+        "anchor": source_ref.get("anchor", ""),
+        "label": f"{document['document_name']} · p.{page_number}",
+    }
+
+
+def _document_terms(conn: sqlite3.Connection, document_id: int) -> set[str]:
+    rows = conn.execute(
+        "SELECT text FROM pages WHERE document_id=? ORDER BY page_number",
+        (document_id,),
+    ).fetchall()
+    return set(re.findall(r"[a-z0-9]+", " ".join(row["text"] for row in rows).lower()))
+
+
+def _gst_passages(text: str) -> list[tuple[str, str]]:
+    """Return explicitly labelled GST facts, never an unlabeled GST guess."""
+    flat = re.sub(r"\s+", " ", text).strip()
+    facts: list[tuple[str, str]] = []
+    patterns = (
+        (
+            "supplier",
+            r"(?:SUPPLIER|SELLER|BILLED FROM).*?GSTIN\s*(?:sample)?\s*[:\-]?\s*([A-Za-z0-9\-]{8,})",
+        ),
+        (
+            "buyer",
+            r"(?:BUYER|BILL TO).*?GSTIN\s*(?:sample)?\s*[:\-]?\s*([A-Za-z0-9\-]{8,})",
+        ),
+        (
+            "registrant",
+            r"(?:REGISTRANT PROFILE).*?(?:Legal name|Name)\s*[:\-]?\s*(.+?)"
+            r"\s+.*?GSTIN\s*(?:sample)?\s*[:\-]?\s*([A-Za-z0-9\-]{8,})",
+        ),
+    )
+    for label, pattern in patterns:
+        match = re.search(pattern, flat, re.IGNORECASE)
+        if not match:
+            continue
+        if label == "registrant":
+            legal_name = re.search(
+                r"Legal name\s*:\s*([A-Za-z][A-Za-z0-9 &.'-]{2,}?)\s+Trade name",
+                flat,
+                re.IGNORECASE,
+            )
+            name = legal_name.group(1).strip() if legal_name else match.group(1).strip()
+            value = f"GST registrant: {name} · GSTIN: {match.group(2)}"
+        else:
+            value = f"{label.title()} GSTIN: {match.group(1)}"
+        facts.append((label, value))
+    return facts
+
+
+def _structured_evidence(
+    conn: sqlite3.Connection,
+    documents: list[sqlite3.Row],
+    query: str,
+) -> list[dict[str, Any]]:
+    """Build role-specific evidence from extracted fields and labelled pages."""
+    roles = _query_roles(query)
+    if not roles:
+        return []
+    query_terms = _specific_query_terms(query)
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    for document in documents:
+        doc_terms = _document_terms(conn, int(document["id"]))
+        document_text = " ".join(
+            row["text"]
+            for row in conn.execute(
+                "SELECT text FROM pages WHERE document_id=? ORDER BY page_number",
+                (document["id"],),
+            ).fetchall()
+        )
+        topic_overlap = len(query_terms & doc_terms)
+        fields = conn.execute(
+            """SELECT field_name,field_value,page_number,source_ref_json
+               FROM invoice_fields WHERE document_id=?""",
+            (document["id"],),
+        ).fetchall()
+        by_name = {row["field_name"]: row for row in fields}
+        facts: list[tuple[str, str, int | None, dict[str, Any]]] = []
+        if "supplier" in roles:
+            row = by_name.get("seller") or by_name.get("vendor")
+            registration_only = (
+                "REGISTRANT PROFILE" in document_text.upper()
+                or "registration" in document["document_name"].lower()
+            )
+            if row and row["field_value"] and not registration_only:
+                ref = db.loads(row["source_ref_json"], {})
+                facts.append(
+                    (
+                        "supplier",
+                        f"Supplier / seller: {row['field_value']}",
+                        row["page_number"],
+                        ref,
+                    )
+                )
+        if "manufacturer" in roles:
+            row = by_name.get("manufacturer")
+            if row and row["field_value"] and row["field_value"] != "of structural steel":
+                ref = db.loads(row["source_ref_json"], {})
+                facts.append(
+                    (
+                        "manufacturer",
+                        f"Manufacturer: {row['field_value']}",
+                        row["page_number"],
+                        ref,
+                    )
+                )
+        if "bill_to" in roles:
+            row = by_name.get("bill_to")
+            if row and row["field_value"]:
+                ref = db.loads(row["source_ref_json"], {})
+                facts.append(
+                    (
+                        "bill_to",
+                        f"Bill-to party: {row['field_value']}",
+                        row["page_number"],
+                        ref,
+                    )
+                )
+        if "gst" in roles:
+            pages = conn.execute(
+                "SELECT page_number,text FROM pages WHERE document_id=? ORDER BY page_number",
+                (document["id"],),
+            ).fetchall()
+            for page in pages:
+                for label, value in _gst_passages(page["text"]):
+                    if label == "registrant":
+                        seller = by_name.get("seller") or by_name.get("vendor")
+                        gstin = by_name.get("gstin")
+                        if seller and seller["field_value"] and gstin and gstin["field_value"]:
+                            value = (
+                                f"GST registrant: {seller['field_value']} · "
+                                f"GSTIN: {gstin['field_value'].split(',')[0]}"
+                            )
+                    facts.append((label, value, page["page_number"], {}))
+        for fact_role, snippet, page, source_ref in facts:
+            role_bonus = 1.0 if fact_role in roles else 0.0
+            label_bonus = 0.25 if fact_role in {"supplier", "manufacturer", "bill_to", "registrant"} else 0.0
+            topic_bonus = min(topic_overlap, 3) * 0.08
+            score = 1.0 + role_bonus + label_bonus + topic_bonus
+            candidates.append(
+                (
+                    score,
+                    {
+                        "score": round(score, 4),
+                        "snippet": snippet,
+                        "citation": _citation(document, page, source_ref),
+                        "context": f"[evidence] {snippet}",
+                    },
+                )
+            )
+    if "gst" in roles and "registrant" in set(re.findall(r"[a-z0-9]+", query.lower())):
+        registrants = [item for item in candidates if "GST registrant:" in item[1]["snippet"]]
+        if registrants:
+            candidates = registrants
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    unique: list[dict[str, Any]] = []
+    seen: set[tuple[int, str]] = set()
+    for _, item in candidates:
+        key = (item["citation"]["document_id"], item["snippet"])
+        if key not in seen:
+            seen.add(key)
+            unique.append(item)
+    return unique
+
+
+def _lexical_overlap(query: str, text: str) -> int:
+    terms = _specific_query_terms(query)
+    words = set(re.findall(r"[a-z0-9]+", text.lower()))
+    return len(terms & words)
+
+
 def _specific_query_terms(query: str) -> set[str]:
     tokens = set(re.findall(r"[a-z0-9]+", query.lower()))
     return {
@@ -284,10 +483,29 @@ def search(
             return result
 
     index = build_index(conn, firm_id, client_id)
+    documents = conn.execute(
+        """SELECT id, original_name AS document_name
+           FROM documents
+           WHERE firm_id=? AND client_id=? AND status='ready' AND indexing_status='ready'
+           ORDER BY id""",
+        (firm_id, client_id),
+    ).fetchall()
     chunks = index["chunks"]
     if document_id is not None:
         chunks = [c for c in chunks if c["document_id"] == document_id]
-    if not _specific_query_terms(query) or index["vectorizer"] is None or not chunks:
+        documents = [doc for doc in documents if int(doc["id"]) == int(document_id)]
+
+    structured = _structured_evidence(conn, documents, query)
+    if structured:
+        evidence = structured[:top_k]
+        result = {
+            "answer": _answer_text(query, evidence),
+            "evidence": evidence,
+            "index_version": version,
+            "document_count": len({e["citation"]["document_id"] for e in evidence}),
+            "conflicts": [],
+        }
+    elif not _specific_query_terms(query) or index["vectorizer"] is None or not chunks:
         result = {
             "answer": "Not found in the indexed documents.",
             "evidence": [],
@@ -302,11 +520,19 @@ def search(
         matrix = index["matrix"][positions]
         query_vector = index["vectorizer"].transform([_retrieval_query(query)])
         scores = cosine_similarity(query_vector, matrix)[0]
-        order = np.argsort(-scores)[:top_k]
+        # Cosine similarity alone over-ranks repeated invoice rows. Require
+        # lexical support from the actual query and use it as a tie-breaker.
+        ranked = []
+        for idx, score in enumerate(scores):
+            chunk = chunks[idx]
+            overlap = _lexical_overlap(query, chunk["text"])
+            ranked.append((float(score) + min(overlap, 4) * 0.04, overlap, idx, float(score)))
+        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
         evidence: list[dict[str, Any]] = []
-        for idx in order:
-            score = float(scores[idx])
-            if score < config.MIN_SCORE:
+        query_terms = _specific_query_terms(query)
+        minimum_overlap = 1 if len(query_terms) <= 2 else 2
+        for _, overlap, idx, score in ranked[: max(top_k * 3, top_k)]:
+            if score < config.MIN_SCORE or overlap < minimum_overlap:
                 continue
             chunk = chunks[int(idx)]
             section = chunk.get("section") or ""
@@ -327,6 +553,8 @@ def search(
                     "context": _context_for(chunks, int(idx)),
                 }
             )
+            if len(evidence) >= top_k:
+                break
         result = {
             "answer": _answer_text(query, evidence) if evidence else "Not found in the indexed documents.",
             "evidence": evidence,

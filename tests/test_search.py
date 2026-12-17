@@ -72,6 +72,98 @@ def test_supplier_manufacturer_query_returns_compact_role_passages(client, works
     assert len(text) < 1200
 
 
+def test_supplier_and_manufacturer_roles_stay_distinct(client, workspace):
+    result = ask(
+        client, workspace["token"], workspace["firm_id"],
+        workspace["clients"]["meridian"], "Who supplied the steel?",
+    )
+    assert "Rivetlane Metals Distribution" in result["answer"]
+    assert "Arcbeam Rolling Works" not in result["answer"]
+    assert all("Supplier / seller:" in item["snippet"] for item in result["evidence"])
+    assert all(item["citation"]["document_id"] != workspace["docs"]["registration"]["id"]
+               for item in result["evidence"])
+
+    result = ask(
+        client, workspace["token"], workspace["firm_id"],
+        workspace["clients"]["meridian"], "Who manufactured the steel?",
+    )
+    assert "Arcbeam Rolling Works" in result["answer"]
+    assert all(item["citation"]["document_id"] not in {
+        workspace["docs"]["agreement"]["id"],
+        workspace["docs"]["notice"]["id"],
+    } for item in result["evidence"])
+
+
+def test_bill_to_comes_from_structured_extraction(client, workspace):
+    result = ask(
+        client, workspace["token"], workspace["firm_id"],
+        workspace["clients"]["meridian"], "Who is the bill-to party?",
+    )
+    assert "Meridian Venue Works" in result["answer"]
+    assert result["evidence"]
+    assert result["evidence"][0]["citation"]["document_id"] == workspace["docs"]["distributor"]["id"]
+
+
+def test_gst_registrant_distinguishes_registration_and_invoice_parties(client, workspace):
+    result = ask(
+        client, workspace["token"], workspace["firm_id"],
+        workspace["clients"]["meridian"], "Who is the GST registrant?",
+    )
+    assert "Arcbeam Rolling Works" in result["answer"]
+    assert "OSDEMOX010SA1ZX" in result["answer"]
+    assert "DEMO-BUYER-RM-071" not in result["answer"]
+    assert result["evidence"][0]["citation"]["document_id"] == workspace["docs"]["registration"]["id"]
+
+
+def test_role_answers_do_not_use_unrelated_table_rows(client, workspace):
+    result = ask(
+        client, workspace["token"], workspace["firm_id"],
+        workspace["clients"]["meridian"], "Who is the seller or distributor of the steel?",
+    )
+    assert "Rivetlane Metals Distribution" in result["answer"]
+    assert len(result["answer"]) < 500
+    assert not any("RM-001" in item["snippet"] for item in result["evidence"])
+
+
+def test_unsupported_specific_question_has_no_fallback_passage(client, workspace):
+    result = ask(
+        client, workspace["token"], workspace["firm_id"],
+        workspace["clients"]["meridian"],
+        "What is the office coffee machine serial number?",
+    )
+    assert result["answer"] == "Not found in the indexed documents."
+    assert result["evidence"] == []
+
+
+def test_agreement_deadline_is_page_13(client, workspace):
+    result = ask(
+        client, workspace["token"], workspace["firm_id"],
+        workspace["clients"]["cedar"],
+        "What is the claim deadline for a delayed temperature-controlled shipment?",
+    )
+    assert "14 calendar days" in result["answer"]
+    assert result["evidence"][0]["citation"]["document_id"] == workspace["docs"]["agreement"]["id"]
+    assert result["evidence"][0]["citation"]["page"] == 13
+
+
+def test_one_document_scope_excludes_other_workspace_documents(client, workspace):
+    agreement_id = workspace["docs"]["agreement"]["id"]
+    result = client.post(
+        "/api/search",
+        headers={"X-Session-Token": workspace["token"]},
+        json={
+            "firm_id": workspace["firm_id"],
+            "client_id": workspace["clients"]["cedar"],
+            "query": "What is the claim deadline for a delayed temperature-controlled shipment?",
+            "document_id": agreement_id,
+            "top_k": 5,
+        },
+    ).json()
+    assert result["evidence"]
+    assert {item["citation"]["document_id"] for item in result["evidence"]} == {agreement_id}
+    assert "14 calendar days" in result["answer"]
+
+
 def test_context_does_not_cross_documents_and_explicit_conflicts_are_returned(client, workspace):
     result = ask(
         client,
